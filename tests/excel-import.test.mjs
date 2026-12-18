@@ -1,0 +1,48 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import ExcelJS from 'exceljs';
+import {readExcel,parseImportDate} from '../lib/excel-import.mjs';
+import handler from '../netlify/functions/import-excel.mjs';
+test('Excel import decodes headers, dates and declaration text with officer per row',async()=>{
+ const wb=new ExcelJS.Workbook();
+ const cover=wb.addWorksheet('ปก');cover.addRow(['ทะเบียน']);
+ const sh=wb.addWorksheet('ข้อมูล');sh.addRow(['รายการใบขนสินค้า']);sh.addRow(['วันนำเข้า','ใบขนสินค้าขาเข้า','บริษัท','เจ้าหน้าที่ผู้รับผิดชอบ','ประเภทสิทธิ']);
+ sh.addRow([new Date(Date.UTC(2026,11,18)),'000123456789012345','บริษัท ตัวอย่าง','เจ้าหน้าที่ A','มาตรา 70']);
+ sh.addRow(['18/12/2569',12,'บริษัท ตัวอย่าง 2','เจ้าหน้าที่ B','ประเภท 3 ภาค 4']);
+ sh.getCell('B4').numFmt='000000';
+ sh.addRow(['18 ธ.ค. 2569','กข/001-2569','บริษัท ตัวอย่าง 3','เจ้าหน้าที่ C','']);
+ sh.addRow(['31/02/2569','x','บริษัท ตัวอย่าง 4','เจ้าหน้าที่ D','']);
+ sh.addRow(['2026-12-18',1234567890123456,'บริษัท ตัวอย่าง 5','เจ้าหน้าที่ E','']);
+ const bytes=Buffer.from(await wb.xlsx.writeBuffer());
+ const parsed=await readExcel(bytes);
+ assert.equal(parsed.sheet,'ข้อมูล');assert.equal(parsed.hasOwner,true);assert.equal(parsed.hasType,true);
+ assert.equal(parsed.rows.length,5);assert.equal(parsed.rows[0].num,'000123456789012345');assert.equal(parsed.rows[0].importDate,'2026-12-18');assert.equal(parsed.rows[0].ownerName,'เจ้าหน้าที่ A');
+ assert.equal(parsed.rows[1].num,'000012');assert.equal(parsed.rows[1].importDate,'2026-12-18');assert.equal(parsed.rows[1].type,'3');
+ assert.equal(parsed.rows[2].importDate,'2026-12-18');assert.equal(parsed.rows[2].num,'กข/001-2569');
+ assert(parsed.rows[3].issues.includes('วันนำเข้าไม่ถูกต้อง'));
+ assert(parsed.rows[4].issues.some(x=>x.includes('15 หลัก')));
+ assert.equal(parseImportDate('๒๙/๐๒/๒๕๖๗'),'2024-02-29');
+ assert.equal(parseImportDate('31/02/2569'),null);
+ assert.equal(parseImportDate('2026-12-18'),'2026-12-18');
+ const serial=(Date.UTC(2026,11,18)-Date.UTC(1899,11,30))/86400000;
+ assert.equal(parseImportDate(serial),'2026-12-18');
+ assert.equal(parseImportDate('2569-12-18'),'2026-12-18');
+ const response=await handler(new Request('https://sample.test/api/import-excel',{method:'POST',headers:{origin:'https://sample.test'},body:bytes}));
+ assert.equal(response.status,200);assert.equal((await response.json()).rows.length,5);
+ const denied=await handler(new Request('https://sample.test/api/import-excel',{method:'POST',headers:{origin:'https://other.test'},body:bytes}));
+ assert.equal(denied.status,403);
+ const invalid=await handler(new Request('https://sample.test/api/import-excel',{method:'POST',headers:{origin:'https://sample.test'},body:'invalid'}));
+ assert.equal(invalid.status,400);
+});
+
+test('imports tariff and arbitrary other category with original description',async()=>{
+ const wb=new ExcelJS.Workbook(),sh=wb.addWorksheet('ข้อมูล');
+ sh.addRow(['วันนำเข้า','ใบขนสินค้าขาเข้า','บริษัท','เจ้าหน้าที่ผู้รับผิดชอบ','ประเภทสิทธิ','รายละเอียดประเภท']);
+ sh.addRow(['15/01/2567','T1','A','เจ้าหน้าที่ A','ปัญหาพิกัด','พิกัดที่ต้องตรวจสอบ']);
+ sh.addRow(['2024-01-15','O1','B','เจ้าหน้าที่ B','ปัญหามูลค่าศุลกากร','']);
+ sh.addRow(['2024-01-15','O2','C','เจ้าหน้าที่ C','อื่น ๆ','']);
+ const out=await readExcel(Buffer.from(await wb.xlsx.writeBuffer()));
+ assert.equal(out.rows[0].type,'tariff');assert.equal(out.rows[0].typeDetail,'พิกัดที่ต้องตรวจสอบ');
+ assert.equal(out.rows[1].type,'other');assert.equal(out.rows[1].typeDetail,'ปัญหามูลค่าศุลกากร');
+ assert.equal(out.rows[2].type,'other');assert(out.rows.every(r=>!r.issues.length));
+});
